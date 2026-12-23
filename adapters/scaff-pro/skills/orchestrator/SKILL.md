@@ -82,9 +82,9 @@ For each ready task in the current batch:
    ```powershell
    node tools/context-pack.mjs --id <packId> --module <module> --skill <skill> --ac <ac1>
    ```
-   Load exactly one relevant domain skill; include only the bounded context pack and the task's `files`, `ac`, `verify`, and done criteria.
-3. **Lock owned files:** acquire each owned file with `harness.mjs lock acquire`. Never edit outside the task's `files`.
-4. **Admit the task** before dispatch (`claim --job <jobId>` or `update --status running --job <jobId>`), then spawn with the compact prompt below.
+   Load one relevant domain skill through the pack. Provide only `contextText` and task metadata not already present there; retrieve omitted symbols if needed before editing.
+3. **Admit the task** before dispatch (`claim --job <jobId>` or `update --status running --job <jobId>`). Admission reserves its write paths; do not acquire manual locks on the same paths.
+4. **Start the matching harness job** with `harness.mjs job update <jobId> --status running --run <runId> --task <taskId>` to share the claim's reservation. The write scopes must match; dispatch only after both commands succeed.
 5. **For a lead task:** delegate only when the tool is permitted and both planner and runtime depth limits allow it. Otherwise return a child-task proposal to the coordinator for scheduling within the runtime limit. A lead never edits files itself.
 6. **At the runtime limit:** return a receipt or a `BLOCKED`/`INCOMPLETE` summary with what remains.
 
@@ -98,17 +98,17 @@ Read-only: reference repos, evidence/, release/, active config, other tasks' fil
 AC: <ac ids> | Skill to load: <skill or none> | Class/route: <class> / <route>
 Objective: <title>
 Context pack: <harness/context/... path>
-Done means: implement/verify, run <verify>, emit compact receipt via tools/receipt.mjs.
-Rules: no paid fallback; no invented limits/PASS; one writer per file; acquire locks; if blocked or needing deeper subagents, return a structured proposal instead of expanding scope.
-Return: compact receipt JSON + changed files + test/oracle result; detailed logs stay on disk.
+Done means: implement/verify, run <verify>, save the full receipt on disk.
+Rules: no paid fallback; no invented limits/PASS; stay within admitted write paths; if blocked or needing deeper subagents, return a structured proposal instead of expanding scope.
+Return: output from `receipt.mjs validate --file <receipt.json> --summary`; keep diffs and logs on disk.
 ```
 
 ## 5. Converge, review, integrate
 
-- Each worker returns a **compact receipt** (`tools/receipt.mjs`), not raw logs. Validate with `receipt.mjs validate`; `ite-guard` must pass before any scoped `PASS`.
+- Each worker returns a validated handoff from `receipt.mjs validate --file <receipt.json> --summary`; `ite-guard` must pass before any scoped `PASS`.
 - Reviewer/verifier tasks read the actual diff, tests, and AC; they never edit files.
 - On failure: increment the anti-loop counter (`harness.mjs loop check`), change method or stop after 2 identical attempts. Never duplicate a job.
-- Integration is owned by the parent/lead, one task at a time: re-run affected tests/oracle, confirm AC trace with `ac-trace`, check no unauthorized writes, then mark `done` with verdict and receipt path.
+- Integration is owned by the caller, one task at a time: re-run affected tests/oracle, confirm AC trace with `ac-trace`, and check write scope. A lead can finish planning with `--status done` and no verdict. Planning completion cannot satisfy a dependency on a verified result. A result needs `--status done --verdict PASS --receipt <path>`; a failed verification uses `--status failed --verdict FAIL`.
 - Final handoff to the main context: plan status summary + compact receipts + unresolved blockers. Keep full logs under `harness/`.
 
 ## 6. Stop conditions

@@ -6,14 +6,17 @@
 // durable state under harness/runs/orchestrator/<runId>/plan.json.
 // Optional --plannerRoute uses only an allowlisted FREE route for proposals; coordinator owns
 // validation, expansion and admission. The caller dispatches admitted tasks.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   WORKSPACE, HARNESS_DIR, readJson, nowIso, sha256, parseArgs, ensureDir, safeId, sleepSync,
   assertSafeRelativePath, resolveAuthorizedRead, resolveAuthorizedWrite,
-  acquireLock, releaseLock, atomicWrite, ramOk, rel,
+  acquireLock, releaseLock, atomicWrite, canonicalPathIdentity, ramOk, rel,
 } from './lib/common.mjs';
 import { canonicalJobIdentity } from './lib/job-identity.mjs';
+import {
+  reservationState, sameJob, sameWritePaths, withWriteReservations, writeConflict, writePaths,
+} from './lib/write-reservation.mjs';
 import { concurrencyLimitFor, providerForRoute, routeHasCapacity, routePolicySummary, validatePolicyProfiles } from './lib/route-policy.mjs';
 import { validateReceipt } from './receipt.mjs';
 import { chat, isAllowlisted } from './lib/model-client.mjs';
@@ -26,6 +29,9 @@ const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const ROLES = new Set(['lead', 'worker', 'reviewer', 'integrator']);
 const STATUSES = new Set(['pending', 'running', 'done', 'failed', 'blocked', 'cancelled']);
 const VERDICTS = new Set(['PASS', 'FAIL', 'BLOCKED', 'INCOMPLETE', 'HOLD']);
+const TERMINAL_VERDICTS = {
+  done: ['PASS'], failed: ['FAIL', 'INCOMPLETE'], blocked: ['BLOCKED', 'HOLD'], cancelled: ['INCOMPLETE'],
+};
 const FROZEN_PREFIXES = ['evidence/', 'release/', 'integration/opencode/backups/'];
 const PLAN_SCHEMA = 'scaff-pro-orchestration-plan/v2';
 const DEFAULT_MAX_DEPTH = 4;
@@ -451,9 +457,17 @@ function buildPlan(input, tasksRaw, { runId, maxDepth, maxParallel, maxTasks, so
 }
 
 function isAccepted(t) {
-  if (!t || t.status !== 'done') return false;
-  if (t.role === 'lead') return true;
-  return t.verdict === 'PASS';
+  return t?.status === 'done' && t.verdict === 'PASS' && !!t.receipt &&
+    /^[0-9a-f]{64}$/.test(t.receiptSha256);
+}
+function parentReady(t) {
+  return t?.role === 'lead' && (t.status === 'running' || isAccepted(t) || isPlanningComplete(t));
+}
+function isPlanningComplete(t) {
+  // Old plans recorded receiptless lead planning as PASS. This still opens
+  // the parent edge but never satisfies an explicit result dependency.
+  return t.status === 'done' && (t.planningComplete === true ||
+    (t.role === 'lead' && t.verdict === 'PASS' && !t.receipt));
 }
 function routeCounts(plan) {
   // Capacity is provider-wide: all confirmed XemaruX routes share the confirmed provider limit.
@@ -467,17 +481,6 @@ function routeCounts(plan) {
   return c;
 }
 function activeCount(plan) { return plan.tasks.filter((t) => t.status === 'running').length; }
-function filesConflictRunning(plan, t) {
-  const norm = (f) => f.toLowerCase();
-  for (const o of plan.tasks) {
-    if (o.id === t.id || o.status !== 'running' || !o.files.length) continue;
-    for (const a of t.files) for (const b of o.files) {
-      const x = norm(a), y = norm(b);
-      if (x === y || x.startsWith(y + '/') || y.startsWith(x + '/')) return o.id;
-    }
-  }
-  return null;
-}
 function statusView(plan) {
   const counts = { pending: 0, running: 0, done: 0, failed: 0, blocked: 0, cancelled: 0 };
   for (const t of plan.tasks) counts[t.status] = (counts[t.status] || 0) + 1;
@@ -488,11 +491,9 @@ function statusView(plan) {
     const blockers = [];
     if (t.parent !== null) {
       const p = byId.get(t.parent);
-      if (!p || !['running', 'done'].includes(p.status)) blockers.push(`PARENT_NOT_STARTED:${t.parent}`);
-      else if (p.status === 'done' && !isAccepted(p)) blockers.push(`PARENT_NOT_ACCEPTED:${t.parent}`);
+      if (!parentReady(p)) blockers.push(`PARENT_NOT_READY:${t.parent}`);
     }
-    for (const d of t.effectiveDependsOn) {
-      if (d === t.parent) continue;
+    for (const d of t.dependsOn) {
       const dep = byId.get(d);
       if (!dep || dep.status !== 'done') {
         if (dep && ['failed', 'blocked', 'cancelled'].includes(dep.status)) {
@@ -513,23 +514,73 @@ function statusView(plan) {
     active: activeCount(plan), maxParallel: plan.maxParallel, slotsRemaining: Math.max(0, plan.maxParallel - activeCount(plan)),
     routeActive: rc, routeLimits: limits, xemaruxOnlyConfirmedCap: true, globalCap: null,
   };
-  return { counts, ready, blocked, active, capacity, failedDependencies: failedDeps };
+  const planningComplete = plan.tasks.filter(isPlanningComplete).map((t) => t.id);
+  const accepted = plan.tasks.filter(isAccepted).map((t) => t.id);
+  return { counts, ready, blocked, active, planningComplete, accepted, capacity, failedDependencies: failedDeps };
 }
 
-function bindReceipt(receiptPath, plan, t) {
-  const v = validateReceipt(receiptPath);
+function sameAc(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && new Set(a).size === new Set(b).size &&
+    b.every((id) => a.includes(id));
+}
+function matchesScope(actual, expected) {
+  return expected && typeof expected === 'object' && !Array.isArray(expected) &&
+    Object.keys(expected).length > 0 && Object.keys(expected).every((key) => (
+      (key === 'caseId' && typeof expected.caseId === 'string' && actual.caseId === expected.caseId) ||
+      (key === 'ac' && sameAc(actual.ac, expected.ac))
+    ));
+}
+function bindReceipt(receipt, plan, t) {
+  const v = validateReceipt(receipt);
   if (!v.ok) invalid('RECEIPT_INVALID', v.violations.map((x) => x.code).join(','));
-  if (receiptPath.model !== t.route) invalid('RECEIPT_ROUTE_MISMATCH', `${receiptPath.model} != ${t.route}`);
-  if (t.jobId && receiptPath.jobId !== t.jobId) invalid('RECEIPT_JOB_MISMATCH', `${receiptPath.jobId} != ${t.jobId}`);
-  const prov = receiptPath.provenance;
+  if (receipt.model !== t.route) invalid('RECEIPT_ROUTE_MISMATCH', `${receipt.model} != ${t.route}`);
+  if (!t.jobId || receipt.jobId !== t.jobId) invalid('RECEIPT_JOB_MISMATCH', `${receipt.jobId} != ${t.jobId}`);
+  const prov = receipt.provenance;
   if (!prov || prov.runId !== plan.runId || prov.taskId !== t.id || prov.sourceSha256 !== t.sourceSha256) {
     invalid('RECEIPT_BINDING_MISMATCH', 'provenance must bind runId, taskId, sourceSha256');
   }
-  if (receiptPath.verdict !== 'PASS') invalid('RECEIPT_VERDICT_NOT_PASS', receiptPath.verdict);
-  return true;
+  if (receipt.verdict !== 'PASS') invalid('RECEIPT_VERDICT_NOT_PASS', receipt.verdict);
+  const expectedTask = t.scope?.caseId ?? t.verificationContract?.scope?.caseId ?? t.title;
+  if (receipt.task !== expectedTask) invalid('RECEIPT_TASK_MISMATCH', t.id);
+  if (t.ac.length && !sameAc(receipt.scope.ac, t.ac)) invalid('RECEIPT_AC_MISMATCH', t.id);
+  if (t.scope != null && !matchesScope(receipt.scope, t.scope)) invalid('RECEIPT_SCOPE_MISMATCH', t.id);
+  const files = new Set(t.files.map((file) => canonicalPathIdentity(file)));
+  const writes = new Set(receipt.writes.map((file) => canonicalPathIdentity(file)));
+  if ([...writes].some((write) => !files.has(write))) invalid('RECEIPT_WRITE_OUT_OF_SCOPE', t.id);
+  if (files.size && !files.has(canonicalPathIdentity(receipt.candidate.path))) {
+    invalid('RECEIPT_CANDIDATE_OUT_OF_SCOPE', t.id);
+  }
+  const contract = t.verificationContract;
+  if (contract == null) return;
+  const keys = Object.keys(contract);
+  if (typeof contract !== 'object' || Array.isArray(contract) || !keys.length ||
+      !keys.every((key) => ['scope', 'candidate', 'writes'].includes(key))) {
+    invalid('UNSUPPORTED_VERIFICATION_CONTRACT', t.id);
+  }
+  if ('scope' in contract && !matchesScope(receipt.scope, contract.scope)) {
+    invalid('RECEIPT_CONTRACT_SCOPE_MISMATCH', t.id);
+  }
+  if ('candidate' in contract) {
+    const candidate = contract.candidate;
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate) ||
+        !Object.keys(candidate).length || !Object.keys(candidate).every((key) => (
+          (key === 'path' && typeof candidate.path === 'string' &&
+            canonicalPathIdentity(candidate.path) === canonicalPathIdentity(receipt.candidate.path)) ||
+          (key === 'sha256' && candidate.sha256 === receipt.candidate.sha256)
+        ))) invalid('RECEIPT_CONTRACT_CANDIDATE_MISMATCH', t.id);
+  }
+  if ('writes' in contract) {
+    if (!Array.isArray(contract.writes) || contract.writes.some((file) => typeof file !== 'string')) {
+      invalid('RECEIPT_CONTRACT_WRITES_MISMATCH', t.id);
+    }
+    const expected = new Set(contract.writes.map((file) => canonicalPathIdentity(file)));
+    if (expected.size !== writes.size || [...expected].some((file) => !writes.has(file))) {
+      invalid('RECEIPT_CONTRACT_WRITES_MISMATCH', t.id);
+    }
+  }
 }
 
-function checkAdmission(plan, t) {
+function checkAdmission(plan, t, jobId) {
   if (t.status !== 'pending') invalid('INVALID_TRANSITION', `${t.id}: ${t.status} -> running`);
   const view = statusView(plan);
   const ready = view.ready.some((r) => r.id === t.id);
@@ -545,11 +596,24 @@ function checkAdmission(plan, t) {
   const provider = providerForRoute(t.route);
   const providerActive = rc[provider] || 0;
   if (!routeHasCapacity(t.route, providerActive)) invalid('ROUTE_CAPACITY_FULL', `${provider} active ${providerActive} at confirmed provider limit`);
-  const conflict = filesConflictRunning(plan, t);
-  if (conflict) invalid('FILE_LOCKED_BY_RUNNING_TASK', `${t.id} shares files with running ${conflict}`);
+  const paths = writePaths(t.files);
+  const { active, jobs } = reservationState();
+  const owner = active.find((entry) => entry.kind === 'plan' && sameJob(entry.jobId, jobId));
+  if (owner) invalid('JOB_ALREADY_CLAIMED', `${jobId} is claimed by ${owner.id}`);
+  const job = jobs.find((entry) => sameJob(entry.id, jobId));
+  if (job && (job.status !== 'queued' || !sameWritePaths(paths, writePaths(job.files)))) {
+    invalid('JOB_NOT_CLAIMABLE', `${jobId} must be queued with the same write scope`);
+  }
+  const conflict = writeConflict(paths, active);
+  if (conflict) {
+    const code = conflict.kind === 'plan' ? 'FILE_LOCKED_BY_RUNNING_TASK' : 'WRITE_RESERVATION_CONFLICT';
+    invalid(code, `${t.id} shares write paths with ${conflict.kind} ${conflict.id}`);
+  }
+  t.writePaths = paths;
 }
-function applyTransition(plan, t, { status, verdict, jobId, receiptPath, note, binding }) {
+function applyTransition(plan, t, { status, verdict, jobId, receipt, note }) {
   const from = t.status;
+  if (TERMINAL_VERDICTS[from]) invalid('TASK_TERMINAL_LOCKED', t.id);
   if (jobId && t.jobId && jobId !== t.jobId) invalid('JOB_ID_MISMATCH', t.id);
   if (status !== undefined) {
     if (!STATUSES.has(status)) invalid('INVALID_STATUS', String(status));
@@ -562,48 +626,51 @@ function applyTransition(plan, t, { status, verdict, jobId, receiptPath, note, b
   }
   if (verdict !== undefined && !VERDICTS.has(verdict)) invalid('INVALID_VERDICT', String(verdict));
   const targetStatus = status || from;
+  const planningComplete = targetStatus === 'done' && t.role === 'lead' && verdict === undefined && !receipt;
+  const allowedVerdicts = TERMINAL_VERDICTS[targetStatus];
+  if (!allowedVerdicts && verdict !== undefined) invalid('VERDICT_ONLY_ON_TERMINAL', t.id);
+  if (allowedVerdicts && !planningComplete && !allowedVerdicts.includes(verdict)) {
+    invalid('STATUS_VERDICT_MISMATCH', `${targetStatus} requires ${allowedVerdicts.join(' or ')}`);
+  }
+  if (verdict === 'PASS') {
+    if (!receipt) invalid('PASS_REQUIRES_RECEIPT', t.id);
+    bindReceipt(receipt.obj, plan, t);
+  } else if (receipt) {
+    invalid('RECEIPT_ONLY_ON_PASS', t.id);
+  }
   if (targetStatus === 'running' && from === 'pending') {
     if (!jobId) invalid('JOB_ID_REQUIRED', 'running task requires --job <jobId>');
     try { safeId(jobId, 'jobId'); } catch (e) { invalid('UNSAFE_JOB_ID', e.message); }
-    checkAdmission(plan, t);
+    checkAdmission(plan, t, jobId);
     t.admittedAt = nowIso();
   }
-  if (targetStatus === 'done') {
-    const v = verdict !== undefined ? verdict : t.verdict;
-    if (!VERDICTS.has(v)) invalid('VERDICT_REQUIRED_FOR_DONE', t.id);
-    if (t.role === 'lead') {
-      if (v === 'PASS' && receiptPath) bindReceipt(receiptPath, plan, t);
-    } else if (v === 'PASS') {
-      if (!receiptPath) invalid('PASS_REQUIRES_RECEIPT', t.id);
-      bindReceipt(receiptPath, plan, t);
-    }
-  }
-  if (verdict !== undefined) {
-    if (from !== 'done' && targetStatus !== 'done' && targetStatus !== 'failed' && verdict !== 'BLOCKED' && verdict !== 'INCOMPLETE') {
-      invalid('VERDICT_ONLY_ON_TERMINAL', `${t.id}: ${from} -> ${targetStatus} with verdict ${verdict}`);
-    }
-  }
   t.status = targetStatus;
-  if (verdict !== undefined) t.verdict = verdict;
+  t.verdict = verdict ?? null;
+  if (planningComplete) t.planningComplete = true;
   if (jobId !== null && jobId !== undefined) t.jobId = jobId;
-  if (receiptPath !== null && receiptPath !== undefined) t.receipt = binding;
+  t.receipt = receipt?.path ?? null;
+  t.receiptSha256 = receipt?.sha256 ?? null;
   if (note !== undefined) t.note = String(note).slice(0, 500);
   t.updatedAt = nowIso();
 }
-function resolveReceiptArg(plan, t) {
+function resolveReceiptArg() {
   if (args.receipt === undefined) return null;
   let rp;
   try { rp = assertSafeRelativePath(String(args.receipt), 'receipt'); }
-  catch (e) { fail('UNSAFE_RECEIPT_PATH', e.message); }
+  catch (e) { invalid('UNSAFE_RECEIPT_PATH', e.message); }
   rp = rp.replace(/\\/g, '/');
-  if (FROZEN_PREFIXES.some((pre) => rp === pre.slice(0, -1) || rp.startsWith(pre))) fail('UNSAFE_RECEIPT_PATH', rp);
-  if (!rp.startsWith('harness/receipts/')) fail('UNSAFE_RECEIPT_PATH', 'receipt must be under harness/receipts/');
+  if (!rp.startsWith('harness/receipts/')) invalid('UNSAFE_RECEIPT_PATH', 'receipt must be under harness/receipts/');
   let abs;
-  try { abs = resolveAuthorizedRead(WORKSPACE, rp, { label: 'receipt', allowAbsolute: false, mustExist: true }); }
-  catch (e) { fail('RECEIPT_NOT_FOUND', e.message); }
-  const obj = readJson(abs);
-  if (!obj) fail('RECEIPT_INVALID_JSON', rp);
-  return { path: rp, obj };
+  try {
+    const candidate = resolveAuthorizedRead(WORKSPACE, rp,
+      { label: 'receipt', allowAbsolute: false, mustExist: false });
+    abs = resolveAuthorizedRead(join(HARNESS_DIR, 'receipts'), candidate, { label: 'receipt-dir' });
+    if (!statSync(abs).isFile()) throw new Error(`${rp} is not a regular file`);
+  } catch (e) { invalid('RECEIPT_NOT_FOUND', e.message); }
+  try {
+    const bytes = readFileSync(abs);
+    return { path: rp, obj: JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')), sha256: sha256(bytes) };
+  } catch (e) { invalid('RECEIPT_INVALID_JSON', `${rp}: ${e.message}`); }
 }
 
 try {
@@ -640,10 +707,17 @@ try {
     console.log(JSON.stringify({ ok: true, dryRun: true, runId, summary: plan.summary, waves: plan.waves, decomposition: plan.decomposition, next: statusView(plan).ready }, null, 2));
   } else {
     ensureDir(paths.dir);
-    withPlanLock(paths, () => {
-      if (existsSync(paths.planFile) && !args.force) fail('RUN_EXISTS', `plan already exists: ${rel(paths.planFile)} (use --force to replace)`);
+    withPlanLock(paths, () => withWriteReservations(() => {
+      if (existsSync(paths.planFile)) {
+        if (!args.force) invalid('RUN_EXISTS', `plan already exists: ${rel(paths.planFile)} (use --force to replace)`);
+        const prior = readJson(paths.planFile);
+        if (prior?.schema !== PLAN_SCHEMA || prior.runId !== runId || !Array.isArray(prior.tasks) ||
+            prior.tasks.some((task) => task.status !== 'pending' || task.jobId)) {
+          invalid('RUN_ALREADY_STARTED', 'only a pristine plan can be replaced');
+        }
+      }
       atomicWrite(paths.planFile, JSON.stringify(plan, null, 2) + '\n');
-    });
+    }));
     const view = statusView(plan);
     console.log(JSON.stringify({ ok: true, runId, planPath: rel(paths.planFile), summary: plan.summary, waves: plan.waves, decomposition: plan.decomposition, next: view.ready }, null, 2));
   }
@@ -654,6 +728,7 @@ try {
     console.log(JSON.stringify({
       ok: true, runId, planPath: rel(planFile), summary: plan.summary, counts: view.counts,
       active: view.active, ready: view.ready, blocked: view.blocked, capacity: view.capacity,
+      planningComplete: view.planningComplete, accepted: view.accepted,
       failedDependencies: view.failedDependencies,
     }, null, 2));
   } else if (cmd === 'next') {
@@ -663,6 +738,7 @@ try {
     console.log(JSON.stringify({
       ok: true, runId, maxParallel: plan.maxParallel, globalCap: null, routePolicy: plan.routePolicy,
       active: view.active, ready: view.ready, blocked: view.blocked, capacity: view.capacity,
+      planningComplete: view.planningComplete, accepted: view.accepted,
       failedDependencies: view.failedDependencies,
     }, null, 2));
   } else if (cmd === 'claim') {
@@ -672,17 +748,16 @@ try {
     const jobArg = args.job !== undefined ? String(args.job) : null;
     if (jobArg !== null) { try { safeId(jobArg, 'jobId'); } catch (e) { fail('UNSAFE_JOB_ID', e.message); } }
     const paths = loadPlan(runId);
-    withPlanLock(paths, () => {
+    withPlanLock(paths, () => withWriteReservations(() => {
       const fresh = readJson(paths.planFile);
-      if (!fresh || fresh.schema !== PLAN_SCHEMA || fresh.runId !== runId) fail('PLAN_INVALID', 'plan.json invalid');
+      if (!fresh || fresh.schema !== PLAN_SCHEMA || fresh.runId !== runId) invalid('PLAN_INVALID', 'plan.json invalid');
       const t = fresh.tasks.find((x) => x.id === taskId);
-      if (!t) fail('TASK_NOT_FOUND', taskId);
-      try {
-        applyTransition(fresh, t, { status: 'running', jobId: jobArg || `job-${runId}-${taskId}`.slice(0, 64), binding: null });
-      } catch (e) { if (e && e.code) fail(e.code, e.message); throw e; }
+      if (!t) invalid('TASK_NOT_FOUND', taskId);
+      if (t.status === 'running') invalid('INVALID_TRANSITION', `${t.id}: already claimed`);
+      applyTransition(fresh, t, { status: 'running', jobId: jobArg || `job-${runId}-${taskId}`.slice(0, 64) });
       atomicWrite(paths.planFile, JSON.stringify(fresh, null, 2) + '\n');
       console.log(JSON.stringify({ ok: true, runId, task: t.id, status: t.status, jobId: t.jobId, admittedAt: t.admittedAt, capacity: statusView(fresh).capacity }, null, 2));
-    });
+    }));
   } else if (cmd === 'update') {
     const runId = runIdArg();
     const taskId = args.task || args._[1];
@@ -697,23 +772,24 @@ try {
       try { safeId(jobId, 'jobId'); } catch (e) { fail('UNSAFE_JOB_ID', e.message); }
     }
     const paths = loadPlan(runId);
-    withPlanLock(paths, () => {
+    withPlanLock(paths, () => withWriteReservations(() => {
       const fresh = readJson(paths.planFile);
-      if (!fresh || fresh.schema !== PLAN_SCHEMA || fresh.runId !== runId) fail('PLAN_INVALID', 'plan.json invalid');
+      if (!fresh || fresh.schema !== PLAN_SCHEMA || fresh.runId !== runId) invalid('PLAN_INVALID', 'plan.json invalid');
       const t = fresh.tasks.find((x) => x.id === String(taskId));
-      if (!t) fail('TASK_NOT_FOUND', String(taskId));
-      const receiptArg = resolveReceiptArg(fresh, t);
-      if (receiptArg && fresh.tasks.some((x) => x.id !== t.id && x.receipt === receiptArg.path)) fail('RECEIPT_ALREADY_BOUND', receiptArg.path);
-      try {
-        applyTransition(fresh, t, {
-          status, verdict: args.verdict !== undefined ? String(args.verdict) : undefined,
-          jobId, receiptPath: receiptArg ? receiptArg.obj : null, binding: receiptArg ? receiptArg.path : null,
-          note: args.note !== undefined ? String(args.note) : undefined,
-        });
-      } catch (e) { if (e && e.code) fail(e.code, e.message); throw e; }
+      if (!t) invalid('TASK_NOT_FOUND', String(taskId));
+      if (TERMINAL_VERDICTS[t.status]) invalid('TASK_TERMINAL_LOCKED', t.id);
+      const receiptArg = resolveReceiptArg();
+      if (receiptArg && fresh.tasks.some((x) => x.id !== t.id && x.receipt &&
+          canonicalPathIdentity(x.receipt) === canonicalPathIdentity(receiptArg.path))) {
+        invalid('RECEIPT_ALREADY_BOUND', receiptArg.path);
+      }
+      applyTransition(fresh, t, {
+        status, verdict: args.verdict !== undefined ? String(args.verdict) : undefined,
+        jobId, receipt: receiptArg, note: args.note !== undefined ? String(args.note) : undefined,
+      });
       atomicWrite(paths.planFile, JSON.stringify(fresh, null, 2) + '\n');
-      console.log(JSON.stringify({ ok: true, runId, task: { id: t.id, status: t.status, verdict: t.verdict, jobId: t.jobId, receipt: t.receipt, updatedAt: t.updatedAt } }, null, 2));
-    });
+      console.log(JSON.stringify({ ok: true, runId, task: { id: t.id, status: t.status, verdict: t.verdict, planningComplete: t.planningComplete === true, jobId: t.jobId, receipt: t.receipt, updatedAt: t.updatedAt } }, null, 2));
+    }));
   } else {
     console.log(JSON.stringify({
       usage: 'node tools/orchestrate.mjs <command>',
@@ -725,6 +801,7 @@ try {
         'claim --run <runId> --task <id> [--job <jobId>]',
         'update --run <runId> --task <id> --status <pending|running|done|failed|blocked|cancelled> [--verdict <v>] [--job <jobId>] [--receipt <path>] [--note <text>]',
       ],
+      planningCompletion: 'A running lead may transition to done without a verdict for planning completion only.',
       schema: PLAN_SCHEMA,
       defaultMaxDepth: DEFAULT_MAX_DEPTH,
       defaultMaxParallel: DEFAULT_MAX_PARALLEL,

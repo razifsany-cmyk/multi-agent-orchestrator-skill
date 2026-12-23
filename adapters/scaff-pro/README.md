@@ -12,7 +12,7 @@ package:
 - `tools/orchestrate.mjs` — deterministic DAG planner/validator (dedup, file
   ownership conflicts, cycles, depth, waves, route-aware batches). It depends on
   the matching Scaff Pro package, including its route policy, canonical job
-  identity, model client, and receipt validator.
+  identity, write reservation coordinator, model client, and receipt validator.
 - `skills/orchestrator/NOTICE.md` and `LICENSE.upstream` — attribution and MIT
   license.
 
@@ -21,7 +21,8 @@ Changes from upstream:
 - no autonomous permission-bypass CLI launchers or worktree mutation of
   read-only reference repositories;
 - bounded recursive planning from `--instruction`; the caller supplies file
-  ownership and launches admitted workers;
+  ownership and launches admitted workers. Managed claims reserve canonical
+  write paths across runs and can pair with the matching harness job;
 - FREE-only model routes, with two provider-wide XemaruX slots and no
   FreeLLMAPI cap imposed by provider policy; one writer per file;
 - fail-closed file conflict, duplicate task, depth, and frozen-path rejection.
