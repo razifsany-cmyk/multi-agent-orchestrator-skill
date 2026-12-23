@@ -1,0 +1,44 @@
+{
+  "schema": "scaff-pro-orchestration-tasks/v1",
+  "objective": "Example: split a geometry + test + review task across three levels without file conflicts.",
+  "maxDepth": 3,
+  "maxParallel": 2,
+  "tasks": [
+    {
+      "id": "lead-geometry",
+      "title": "Coordinate geometry repair and verification",
+      "role": "lead",
+      "parent": null,
+      "class": "geometry",
+      "ac": ["08.01.01.01.001"],
+      "files": [],
+      "dependsOn": []
+    },
+    {
+      "id": "worker-board",
+      "title": "Fix board overlap exclusion in isolated geometry module",
+      "role": "worker",
+      "parent": "lead-geometry",
+      "class": "geometry",
+      "ac": ["08.01.01.01.001"],
+      "files": ["src/scripts/019-core.js"],
+      "reads": ["src/scripts/019-core.js"],
+      "skill": "geometry",
+      "verify": "node --test tests/unit/geometry.test.mjs",
+      "dependsOn": []
+    },
+    {
+      "id": "worker-check",
+      "title": "Independently verify board geometry regression",
+      "role": "reviewer",
+      "parent": "lead-geometry",
+      "class": "geometry",
+      "ac": ["08.01.01.01.001"],
+      "files": [],
+      "reads": ["src/scripts/019-core.js"],
+      "skill": "engineering-basis",
+      "verify": "node --test tests/unit/geometry.test.mjs",
+      "dependsOn": ["worker-board"]
+    }
+  ]
+}
