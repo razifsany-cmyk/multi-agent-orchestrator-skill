@@ -5,7 +5,7 @@ description: Scaff Pro hierarchical multi-agent orchestration for parallel, coll
 
 # Scaff Pro Hierarchical Multi-Agent Orchestrator
 
-Use this skill when the main orchestrator must run **subagents that can lead further subagents** (default depth 3: orchestrator → lead → worker → sub-worker) without file collisions, duplicate work, or unbounded recursion.
+Use this skill to plan and coordinate hierarchical work without file collisions or duplicate jobs. The deterministic planner supports `maxDepth` up to 4 (default 4, root task counted as 1). OpenCode's runtime harness caps subagent nesting at depth 2: L3/L4 subagents cannot spawn (`Subagent depth limit reached (2)`). A deeper plan can describe work without establishing that the runtime can delegate it at that depth.
 
 Adapted from the MIT-licensed `hyw007726/multi-agent-orchestrator-skill` fork. See `NOTICE.md`. Unlike the upstream autonomous CLI launcher, this Scaff Pro adaptation:
 
@@ -21,9 +21,9 @@ Adapted from the MIT-licensed `hyw007726/multi-agent-orchestrator-skill` fork. S
 | `direct` | Small, sequential, or tightly coupled edit. Do not orchestrate; do it in the main session. |
 | `single_worker` | One substantial task that benefits from one delegated worker. |
 | `parallel` | Independent tasks with disjoint write files and separate verification. |
-| `hierarchical` | Large task needing leads that further split work into sub-workers (max depth 3 unless the user explicitly approves more). |
+| `hierarchical` | Large task needing leads that split work into smaller tasks. Keep runtime dispatch within the OpenCode nesting limit. |
 
-Skip orchestration when tasks share the same files and cannot be ordered. **Shared foundation files are edited first by the parent (or one foundation task) before fan-out.**
+Skip orchestration when tasks share the same files and cannot be ordered. Assign shared foundation files to one writer before fan-out; lead tasks are read-only.
 
 ## 2. Hard constraints (fail closed)
 
@@ -31,32 +31,33 @@ Skip orchestration when tasks share the same files and cannot be ordered. **Shar
 - **No active-config writes:** never edit `~/.config/opencode/opencode.json`, frozen evidence (`evidence/`), or `release/`.
 - **FREE only:** use only `xemarux/deepseek-v4.1-flash-free`, `xemarux/nemotron-3.5-super-free`, `freellmapi/nemotron-3.5-super-vl`. Stop on free-route failure; never escalate to paid.
 - **One writer per file:** every task owns explicit `files`; overlapping paths require an explicit dependency ordering. Acquire `harness.mjs lock acquire <file> --owner <taskId> --pid $PID` before editing and release with the returned token.
-- **Concurrency:** respect `maxParallel` (default 2) and `profiles/routing.json` `concurrencyCap` (max 2 per model). For benchmark runs use 1 in-flight request per route to avoid HTTP 429. Check RAM `>= 3 GB` via `harness.mjs status`.
+- **Concurrency:** `maxParallel` defaults to 4 per plan. The only confirmed provider cap is 2 for XemaruX, shared across both XemaruX routes. There is no global provider cap or FreeLLMAPI provider cap in policy. The benchmark runner uses 1 in-flight request per route.
 - **No invented engineering:** never invent limits, loads, qualifications, or PASS. Missing basis stays `INCOMPLETE` / `HOLD` / `NOT VERIFIED`.
 - **Anti-loop:** stop after 2 identical failed attempts (or the configured budget), change method, or escalate to a human/free route. Never repeat the same job.
 - **Durable state:** all plans, logs, receipts, and job records stay on disk; return only compact receipts to the main context.
 
 ## 3. Plan and validate (deterministic, zero inference)
 
-Write a task file (see `references/tasks.example.json`), then run:
+Use deterministic natural-language decomposition or an explicit task file (see `references/tasks.example.json`):
 
 ```powershell
+node tools/orchestrate.mjs plan --run <runId> --instruction "Review geometry; check DXF; run tests" --dryRun
 node tools/orchestrate.mjs plan --run <runId> --tasks <tasks.json>
 ```
 
 The planner validates and fails closed on:
 
-- duplicate task IDs or duplicate dedup keys (`title + class + AC + files`);
+- duplicate task IDs or duplicate canonical job identities (`DUPLICATE_TASK`), even when task IDs differ; the identity uses normalized task scope and verification fields as well as title, class, AC and files;
 - unknown parents/dependencies, dependency cycles, or parent cycles;
-- hierarchy deeper than `--maxDepth` (default 3);
+- hierarchy deeper than `--maxDepth` or task count above `--maxTasks` (default 24);
 - non-`lead` parents, leads that write files, or leads without children;
 - reviewers that write files;
 - unsafe/frozen file paths;
 - overlapping write files between tasks that are not ordered by a dependency (`FILE_CONFLICT`).
 
-It writes `harness/runs/orchestrator/<runId>/plan.json` with:
+`--dryRun` produces the plan summary and waves without writing. Local decomposition uses clauses and nested lists; it does not infer semantic dependencies or assign write files. Review the generated plan and provide explicit dependencies and file ownership before dispatching edits. The caller launches workers and reviews convergence. A persisted plan is written to `harness/runs/orchestrator/<runId>/plan.json` with:
 - `tasks[]` (id, parent, children, role, class, route, AC, skill, files, effective dependencies, depth, wave, status);
-- `waves[]` and route-aware `batches[]` (respects `maxParallel` and per-route concurrency cap);
+- `waves[]` and provider-aware `batches[]` (respect `maxParallel` and the shared XemaruX cap);
 - `summary` and deterministic `dedupKey` per task.
 
 Useful commands:
@@ -83,9 +84,9 @@ For each ready task in the current batch:
    ```
    Load exactly one relevant domain skill; include only the bounded context pack and the task's `files`, `ac`, `verify`, and done criteria.
 3. **Lock owned files:** acquire each owned file with `harness.mjs lock acquire`. Never edit outside the task's `files`.
-4. **Spawn a subagent** with the compact prompt below. Mark the task `running` with the returned `jobId`.
-5. **For a lead task:** the lead may spawn its own children (if the subagent tool is permitted) using the same protocol and depth limit; otherwise it returns a child-task proposal and the parent spawns them. A lead never edits files itself.
-6. **Sub-worker depth:** at `depth == maxDepth` a worker must not spawn further subagents; it returns a receipt or a `BLOCKED`/`INCOMPLETE` summary with what remains.
+4. **Admit the task** before dispatch (`claim --job <jobId>` or `update --status running --job <jobId>`), then spawn with the compact prompt below.
+5. **For a lead task:** delegate only when the tool is permitted and both planner and runtime depth limits allow it. Otherwise return a child-task proposal to the coordinator for scheduling within the runtime limit. A lead never edits files itself.
+6. **At the runtime limit:** return a receipt or a `BLOCKED`/`INCOMPLETE` summary with what remains.
 
 ### Compact subagent prompt template
 

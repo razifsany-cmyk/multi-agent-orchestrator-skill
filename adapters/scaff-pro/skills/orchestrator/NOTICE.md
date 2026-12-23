@@ -13,3 +13,39 @@ Adaptation for Scaff Pro 3D Agent Optimization:
 - retained the upstream concepts of topology selection, non-overlapping file ownership, phased foundation-first work, durable coordination state, validation, and final caller-owned integration review.
 
 The upstream repository was forked on GitHub to `razifsany-cmyk/multi-agent-orchestrator-skill`; this package contains the adapted Scaff Pro skill, not a copy of the upstream runtime.
+
+## Provenance record (adoption provenance — A12)
+
+### Pinned revisions
+- Upstream: `hyw007726/multi-agent-orchestrator-skill` @ commit `9ba99f3faa28197946bde378eab713666191a386`
+  (`refactor(install-codex.sh): streamline installation process and improve messaging`)
+- Prior adaptation baseline on fork branch `scaff-pro-adaptation`: `https://github.com/razifsany-cmyk/multi-agent-orchestrator-skill` @ commit `b0bd889926f24f0de6ddfa48de3b222867ada891`
+  (`Keep orchestrator dry-run strictly write-free`)
+
+### Imported / adapted files (local Scaff Pro package)
+- `skills/orchestrator/SKILL.md` — skill definition; topology selection, constraints, planner protocol
+- `skills/orchestrator/NOTICE.md` — this attribution file
+- `skills/orchestrator/LICENSE.upstream` — MIT license text (Copyright (c) 2026 hyw007726)
+- `skills/orchestrator/references/tasks.example.json` — example task-file schema
+- `tools/orchestrate.mjs` — deterministic hierarchical planner (adapted from the fork's `adapters/scaff-pro/tools/orchestrate.mjs`)
+
+### Concepts adopted (from upstream / fork)
+- Topology selection (`direct`, `single_worker`, `parallel`, `hierarchical`)
+- Non-overlapping file ownership with dependency-ordered serialization
+- Phased foundation-first work (foundation files edited before fan-out)
+- Durable coordination state (plan.json, runs, locks, receipts on disk)
+- DAG validation: duplicate IDs, dependency cycles, depth caps, lead/worker/reviewer rules
+- Deterministic dedup keys and route-aware parallel batches
+
+### License
+- MIT (see `LICENSE.upstream`); Copyright (c) 2026 hyw007726
+
+### Local SHA-256 hashes
+These hashes describe the local adaptation, separately from the pinned upstream and fork revisions. `NOTICE.md` is excluded because it contains this table.
+
+| File | SHA-256 | Size | Encoding |
+| --- | --- | --- | --- |
+| `skills/orchestrator/SKILL.md` | `fded99b79c75083b1c8ed22461578d389c622b779789a9b36080ef9b4b71a5b8` | 9142 | UTF-8 no BOM |
+| `skills/orchestrator/LICENSE.upstream` | `8193526cc545d1ef35e5a8048ab9293a7c8b9e6fc9e4173bcc08745a41b31eaf` | 1066 | UTF-8 no BOM |
+| `skills/orchestrator/references/tasks.example.json` | `00894225955c1d8e4080fe3f0c11ebd38b0c70a2e8c0ed877453204499ff14ab` | 1312 | UTF-8 no BOM |
+| `tools/orchestrate.mjs` | `51ba451efcc1247dd56284fce716663bd1db1702276119611b957d08a3da37c7` | 40257 | UTF-8 no BOM |
