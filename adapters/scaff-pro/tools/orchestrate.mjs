@@ -456,12 +456,19 @@ function buildPlan(input, tasksRaw, { runId, maxDepth, maxParallel, maxTasks, so
   };
 }
 
-function isAccepted(t) {
-  return t?.status === 'done' && t.verdict === 'PASS' && !!t.receipt &&
-    /^[0-9a-f]{64}$/.test(t.receiptSha256);
+function isAccepted(t, plan, replay) {
+  if (t?.status !== 'done' || t.verdict !== 'PASS' || !t.receipt || !/^[0-9a-f]{64}$/.test(t.receiptSha256)) {
+    return false;
+  }
+  try {
+    const receipt = readReceipt(t.receipt);
+    if (receipt.sha256 !== t.receiptSha256) return false;
+    if (replay) bindReceipt(receipt.obj, plan, t);
+    return true;
+  } catch { return false; }
 }
-function parentReady(t) {
-  return t?.role === 'lead' && (t.status === 'running' || isAccepted(t) || isPlanningComplete(t));
+function parentReady(t, accepted) {
+  return t?.role === 'lead' && (t.status === 'running' || isPlanningComplete(t) || accepted(t));
 }
 function isPlanningComplete(t) {
   // Old plans recorded receiptless lead planning as PASS. This still opens
@@ -481,17 +488,23 @@ function routeCounts(plan) {
   return c;
 }
 function activeCount(plan) { return plan.tasks.filter((t) => t.status === 'running').length; }
-function statusView(plan) {
+function statusView(plan, admissionTask) {
   const counts = { pending: 0, running: 0, done: 0, failed: 0, blocked: 0, cancelled: 0 };
   for (const t of plan.tasks) counts[t.status] = (counts[t.status] || 0) + 1;
   const byId = new Map(plan.tasks.map((t) => [t.id, t]));
+  const replay = new Set(admissionTask ? [...admissionTask.dependsOn, admissionTask.parent] : []);
+  const acceptance = new Map();
+  const accepted = (task) => {
+    if (!acceptance.has(task.id)) acceptance.set(task.id, isAccepted(task, plan, replay.has(task.id)));
+    return acceptance.get(task.id);
+  };
   const ready = [], blocked = [], failedDeps = [];
   for (const t of plan.tasks) {
     if (t.status !== 'pending') continue;
     const blockers = [];
     if (t.parent !== null) {
       const p = byId.get(t.parent);
-      if (!parentReady(p)) blockers.push(`PARENT_NOT_READY:${t.parent}`);
+      if (!parentReady(p, accepted)) blockers.push(`PARENT_NOT_READY:${t.parent}`);
     }
     for (const d of t.dependsOn) {
       const dep = byId.get(d);
@@ -500,7 +513,7 @@ function statusView(plan) {
           blockers.push(`DEPENDENCY_TERMINAL_FAILED:${d}`);
           failedDeps.push({ id: t.id, dependency: d, status: dep.status });
         } else blockers.push(`DEPENDENCY_NOT_DONE:${d}`);
-      } else if (!isAccepted(dep)) blockers.push(`DEPENDENCY_NOT_ACCEPTED:${d}`);
+      } else if (!accepted(dep)) blockers.push(`DEPENDENCY_NOT_ACCEPTED:${d}`);
     }
     if (blockers.length) blocked.push({ id: t.id, wave: t.wave, blockers });
     else ready.push({ id: t.id, role: t.role, route: t.route, wave: t.wave, files: t.files, depth: t.depth });
@@ -515,8 +528,8 @@ function statusView(plan) {
     routeActive: rc, routeLimits: limits, xemaruxOnlyConfirmedCap: true, globalCap: null,
   };
   const planningComplete = plan.tasks.filter(isPlanningComplete).map((t) => t.id);
-  const accepted = plan.tasks.filter(isAccepted).map((t) => t.id);
-  return { counts, ready, blocked, active, planningComplete, accepted, capacity, failedDependencies: failedDeps };
+  return { counts, ready, blocked, active, planningComplete, accepted: plan.tasks.filter(accepted).map((t) => t.id),
+    capacity, failedDependencies: failedDeps };
 }
 
 function sameAc(a, b) {
@@ -582,7 +595,7 @@ function bindReceipt(receipt, plan, t) {
 
 function checkAdmission(plan, t, jobId) {
   if (t.status !== 'pending') invalid('INVALID_TRANSITION', `${t.id}: ${t.status} -> running`);
-  const view = statusView(plan);
+  const view = statusView(plan, t);
   const ready = view.ready.some((r) => r.id === t.id);
   if (!ready) {
     const b = view.blocked.find((x) => x.id === t.id);
@@ -654,9 +667,11 @@ function applyTransition(plan, t, { status, verdict, jobId, receipt, note }) {
   t.updatedAt = nowIso();
 }
 function resolveReceiptArg() {
-  if (args.receipt === undefined) return null;
+  return args.receipt === undefined ? null : readReceipt(args.receipt);
+}
+function readReceipt(receiptPath) {
   let rp;
-  try { rp = assertSafeRelativePath(String(args.receipt), 'receipt'); }
+  try { rp = assertSafeRelativePath(String(receiptPath), 'receipt'); }
   catch (e) { invalid('UNSAFE_RECEIPT_PATH', e.message); }
   rp = rp.replace(/\\/g, '/');
   if (!rp.startsWith('harness/receipts/')) invalid('UNSAFE_RECEIPT_PATH', 'receipt must be under harness/receipts/');

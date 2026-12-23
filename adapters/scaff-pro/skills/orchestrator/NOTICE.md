@@ -48,4 +48,4 @@ These hashes describe the local adaptation, separately from the pinned upstream 
 | `skills/orchestrator/SKILL.md` | `17a02a805f4a61dce5888cfdf7f7af60eec537d99fa7509c7d1b700a72681c28` | 9504 | UTF-8 no BOM |
 | `skills/orchestrator/LICENSE.upstream` | `8193526cc545d1ef35e5a8048ab9293a7c8b9e6fc9e4173bcc08745a41b31eaf` | 1066 | UTF-8 no BOM |
 | `skills/orchestrator/references/tasks.example.json` | `00894225955c1d8e4080fe3f0c11ebd38b0c70a2e8c0ed877453204499ff14ab` | 1312 | UTF-8 no BOM |
-| `tools/orchestrate.mjs` | `021b61c05a9b2dfdea3f99aadc03011963452bb576a91e1db3af615c5b9dd07a` | 44960 | UTF-8 no BOM |
+| `tools/orchestrate.mjs` | `c550417c4642ecbd02dd1fe7e696d71c93a3e3fcc15510d26dbd292bfe19c7d2` | 45583 | UTF-8 no BOM |
