@@ -14,7 +14,6 @@ import {
 const args = parseArgs();
 const cmd = args._[0] || '';
 const ROUTING = readJson(join(WORKSPACE, 'profiles', 'routing.json')) || {};
-const ORCH_DIR = join(HARNESS_DIR, 'runs', 'orchestrator');
 const AC_RE = /^\d{2}\.\d{2}\.\d{2}\.\d{2}\.\d{3}$/;
 const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const ROLES = new Set(['lead', 'worker', 'reviewer', 'integrator']);
@@ -38,8 +37,7 @@ function runIdArg() {
   return id;
 }
 function runPaths(runId) {
-  ensureDir(ORCH_DIR);
-  const dir = resolveAuthorizedWrite(ORCH_DIR, runId, { label: 'orchestrator-run', allowAbsolute: false });
+  const dir = resolveAuthorizedWrite(HARNESS_DIR, `runs/orchestrator/${runId}`, { label: 'orchestrator-run', allowAbsolute: false });
   return {
     dir,
     planFile: join(dir, 'plan.json'),
@@ -317,10 +315,10 @@ try {
     const plan = buildPlan(parsed, tasks, { runId, maxDepth, maxParallel });
     const paths = runPaths(runId);
     if (existsSync(paths.planFile) && !args.force) fail('RUN_EXISTS', `plan already exists: ${rel(paths.planFile)} (use --force to replace)`);
-    ensureDir(paths.dir);
     if (args.dryRun) {
       console.log(JSON.stringify({ ok: true, dryRun: true, runId, summary: plan.summary, waves: plan.waves, next: statusView(plan).ready }, null, 2));
     } else {
+      ensureDir(paths.dir);
       atomicWrite(paths.planFile, JSON.stringify(plan, null, 2) + '\n');
       const view = statusView(plan);
       console.log(JSON.stringify({
